@@ -1,5 +1,12 @@
 package assembler;
 
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
 import java.util.Optional;
 
 public class Montador {
@@ -9,8 +16,14 @@ public class Montador {
     private final AddressingResolver resolver;
     private final Symtab symtab;
     private final Dirtab.EstadoMontador estado;
+    private final ObjectModule modulo;
 
+    /** Saída "plana" (só instruções) usada pela GUI/VM. Não mudou. */
     private String codigoObjeto = "";
+    /** Saída relocável (.obj) com H/D/U/T/E. */
+    private String arquivoObjeto = "";
+
+    private int numeroLinha;
 
     public Montador() {
         this.optab = new Optab();
@@ -18,36 +31,71 @@ public class Montador {
         this.resolver = new AddressingResolver();
         this.symtab = new Symtab();
         this.estado = new Dirtab.EstadoMontador();
+        this.modulo = new ObjectModule();
     }
 
     public void montar(String linhasFonte) {
         reset();
         symtab.reset();
+        estado.reset();
         primeiraPassagem(linhasFonte);
+        validarReferenciasExternas();
         segundaPassagem(linhasFonte);
+        arquivoObjeto = modulo.render();
     }
 
     private void reset() {
         codigoObjeto = "";
+        arquivoObjeto = "";
+        modulo.reset();
     }
+
+    private static String[] dividirLinhas(String fonte) {
+        return fonte.split("\\R", -1);
+    }
+
+    /** Exceção com o número da linha do fonte (quando houver). */
+    private RuntimeException erro(String mensagem) {
+        return new RuntimeException(numeroLinha > 0 ? "Linha " + numeroLinha + ": " + mensagem : mensagem);
+    }
+
+    // ------------------------------------------------------------------ Passagem 1
 
     private void primeiraPassagem(String linhasFonte) {
         estado.locctr = 0;
         estado.baseRegisterValue = null;
+        estado.isFinished = false;
+        numeroLinha = 0;
 
-        String[] linhas = linhasFonte.trim().split("\n");
-        for (String linha : linhas) {
+        for (String linha : dividirLinhas(linhasFonte)) {
+            numeroLinha++;
             ParsedLine token = LexicalAnalyzer.parseLine(linha);
             if (token == null) {
                 continue;
             }
 
-            if (token.label() != null && !token.label().isEmpty()) {
+            boolean temRotulo = token.label() != null && !token.label().isEmpty();
+            String op = token.operation() == null ? "" : token.operation().toUpperCase(Locale.ROOT);
+
+            // START: o rótulo é o nome do módulo (CSNAME). É cadastrado uma única vez,
+            // já com o endereço inicial correto.
+            if (token.isDirective() && op.equals("START")) {
+                dirtab.executar(token.operation(), estado, token.label(), token.operand());
+                if (temRotulo) {
+                    symtab.define(token.label(), estado.startAddress, SymbolType.RELATIVE);
+                }
+                continue;
+            }
+
+            if (temRotulo) {
                 symtab.define(token.label(), estado.locctr, SymbolType.RELATIVE);
             }
 
             if (token.isDirective()) {
                 dirtab.executar(token.operation(), estado, token.label(), token.operand());
+                if (estado.isFinished) {
+                    break; // END: nada depois dele faz parte do módulo
+                }
             } else {
                 Optional<InstructionData> instOpt = optab.get(token.operation());
                 if (instOpt.isPresent()) {
@@ -55,27 +103,50 @@ public class Montador {
                     int avanco = inst.tamanhoPalavras() + (token.e() ? 1 : 0);
                     estado.locctr += avanco;
                 } else {
-                    throw new RuntimeException("Erro: Instrução não reconhecida - " + token.operation());
+                    throw erro("Instrução não reconhecida - " + token.operation());
                 }
             }
         }
+
+        // CSLTH (também calculado no END; aqui cobre programas sem END)
+        estado.csLength = estado.locctr - estado.startAddress;
     }
+
+    /** Um símbolo não pode ser ao mesmo tempo EXTREF e definido neste módulo. */
+    private void validarReferenciasExternas() {
+        numeroLinha = 0;
+        for (String ref : estado.extRefs) {
+            if (symtab.contains(ref)) {
+                throw erro("O símbolo '" + ref + "' está em EXTREF mas também é definido neste módulo");
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ Passagem 2
 
     private void segundaPassagem(String linhasFonte) {
         int startAddress = estado.startAddress;
         estado.locctr = startAddress;
         estado.baseRegisterValue = null;
         estado.isFinished = false;
+        numeroLinha = 0;
 
-        String[] linhas = linhasFonte.trim().split("\n");
-        for (String linha : linhas) {
+        String nomeModulo = estado.programName.isBlank() ? "NONAME" : estado.programName;
+        modulo.header(nomeModulo, startAddress, estado.csLength);
+        modulo.addDefinition(nomeModulo, startAddress, true); // D <CSNAME> 000000 r
+
+        for (String linha : dividirLinhas(linhasFonte)) {
+            numeroLinha++;
             ParsedLine token = LexicalAnalyzer.parseLine(linha);
             if (token == null) {
                 continue;
             }
 
             if (token.isDirective()) {
-                dirtab.executar(token.operation(), estado, token.label(), token.operand());
+                processarDiretiva(token);
+                if (estado.isFinished) {
+                    break;
+                }
                 continue;
             }
 
@@ -85,52 +156,237 @@ public class Montador {
             }
 
             InstructionData inst = instOpt.get();
-            int targetAddress = 0;
             AddressingResult result = null;
 
+            // Modo de relocação da 1ª word da instrução (a 2ª word do formato 4 é sempre 'a')
+            String modoPrimeira = "a";
+
             if (inst.formato() != 2) {
-                if (token.operand() == null || token.operand().isEmpty()) {
-                    // Correção do ERRO 2: Instruções sem operando recebem deslocamento 0 puro
+                String operando = token.operand();
+
+                if (operando == null || operando.isEmpty()) {
+                    // Instruções sem operando (RSUB) recebem deslocamento 0 puro
                     result = new AddressingResult(0, false, false, token.e());
+
+                } else if (token.i() && !token.n() && ehNumero(operando)) {
+                    // Imediato numérico (#5): p=0 e b=0, valor absoluto
+                    result = new AddressingResult(Integer.parseInt(operando), false, false, token.e());
+
+                } else if (ehNumero(operando)) {
+                    result = resolver.resolveAddressing(
+                            Integer.parseInt(operando), estado.locctr, estado.baseRegisterValue, token.e());
+
                 } else {
-                    boolean isNumericImmediate = false;
+                    Optional<SymbolData> symOpt = symtab.lookup(operando);
 
-                    if (token.operand() != null && !token.operand().isEmpty()) {
-                        if (token.i() && !token.n() && ehNumero(token.operand())) {
-                            targetAddress = Integer.parseInt(token.operand());
-                            isNumericImmediate = true;
-                        } else if (ehNumero(token.operand())) {
-                            targetAddress = Integer.parseInt(token.operand());
-                        } else {
-                            Optional<SymbolData> symOpt = symtab.lookup(token.operand());
-                            if (symOpt.isPresent()) {
-                                targetAddress = symOpt.get().endereco();
-                            } else {
-                                throw new RuntimeException("Símbolo indefinido: " + token.operand());
-                            }
-                        }
-                    }
-
-                    if (isNumericImmediate) {
-                        // Força p=0 e b=0 para operandos imediatos numéricos puros para gerar objeto limpo
-                        result = new AddressingResult(targetAddress, false, false, token.e());
-                    } else {
+                    if (symOpt.isPresent()) {
+                        // Símbolo local
                         result = resolver.resolveAddressing(
-                                targetAddress,
-                                estado.locctr,
-                                estado.baseRegisterValue,
-                                token.e()
-                        );
+                                symOpt.get().endereco(), estado.locctr, estado.baseRegisterValue, token.e());
+
+                        if (symOpt.get().tipo() == SymbolType.RELATIVE) {
+                            if (result.isE()) {
+                                modoPrimeira = "r:A20";          // formato 4 local
+                            } else if (!result.isP() && !result.isB()) {
+                                modoPrimeira = "r:D12";          // formato 3 direto local
+                            }
+                            // PC-relativo e base-relativo: diferença entre endereços do mesmo
+                            // módulo, não muda com a relocação -> 'a'
+                        }
+
+                    } else if (estado.extRefs.contains(operando)) {
+                        // Símbolo externo: endereço 0 no .obj + entrada na Tabela de Uso.
+                        // Nunca PC-relativo: ou formato 4 (A20) ou formato 3 direto b=0,p=0 (D12).
+                        result = new AddressingResult(0, false, false, token.e());
+                        modulo.addUse(operando, estado.locctr, token.e() ? "A20" : "D12", '+');
+
+                    } else {
+                        throw erro("Símbolo indefinido: " + operando
+                                + " (não está na Symtab nem em EXTREF)");
                     }
                 }
             }
 
-            codigoObjeto += gerarCodigoObjeto(inst, token, result) + "\n";
-            
+            String texto = gerarCodigoObjeto(inst, token, result);
+            codigoObjeto += texto + "\n";
+
+            // O formato 4 devolve duas words separadas por espaço: "4B1000 000000"
+            List<ObjectModule.Word> words = new ArrayList<>();
+            String[] partes = texto.split(" ");
+            for (int k = 0; k < partes.length; k++) {
+                words.add(new ObjectModule.Word(partes[k], k == 0 ? modoPrimeira : "a"));
+            }
+            modulo.addWords(estado.locctr, words);
+
             int avanco = inst.tamanhoPalavras() + (token.e() ? 1 : 0);
             estado.locctr += avanco;
         }
     }
+
+    /** Diretivas na passagem 2: emitem D/T/E quando necessário e então avançam o LOCCTR. */
+    private void processarDiretiva(ParsedLine token) {
+        String op = token.operation().toUpperCase(Locale.ROOT);
+
+        switch (op) {
+            case "EXTDEF" -> {
+                for (String nome : Dirtab.dividirLista(token.operand())) {
+                    Optional<SymbolData> sym = symtab.lookup(nome);
+                    if (sym.isEmpty()) {
+                        throw erro("EXTDEF: o símbolo '" + nome + "' não está definido neste módulo");
+                    }
+                    modulo.addDefinition(nome, sym.get().endereco(),
+                            sym.get().tipo() == SymbolType.RELATIVE);
+                }
+            }
+            case "WORD" -> emitirWord(token.operand());
+            case "BYTE" -> emitirByte(token.operand());
+            case "RESW", "RESB" -> modulo.closeTextRecord(); // encerra T, sem words zeradas
+            case "END" -> {
+                String entry = token.operand() == null ? "" : token.operand().trim();
+                if (!entry.isEmpty()) {
+                    Optional<SymbolData> sym = symtab.lookup(entry);
+                    if (sym.isEmpty()) {
+                        throw erro("END: o ponto de entrada '" + entry + "' não está definido neste módulo"
+                                + (estado.extRefs.contains(entry) ? " (é um símbolo externo)" : ""));
+                    }
+                    modulo.end(sym.get().endereco());
+                } else {
+                    modulo.end(null);
+                }
+            }
+            default -> {
+                // START, EXTREF, BASE, NOBASE: só atualizam o estado
+            }
+        }
+
+        dirtab.executar(token.operation(), estado, token.label(), token.operand());
+    }
+
+    // ------------------------------------------------------------------ WORD / BYTE
+
+    /**
+     * WORD com expressão de somas/subtrações de números, símbolos locais e símbolos EXTREF.
+     * Símbolo externo não soma nada ao valor: gera U SIMB LOCCTR W24 sinal.
+     */
+    private void emitirWord(String operando) {
+        if (operando == null || operando.isBlank()) {
+            throw erro("WORD exige um operando");
+        }
+        String expr = operando.replaceAll("\\s+", "");
+
+        long valor = 0;
+        int relocLocal = 0;
+        List<String> externos = new ArrayList<>();
+        List<Character> sinaisExternos = new ArrayList<>();
+
+        int pos = 0;
+        while (pos < expr.length()) {
+            char sinal = '+';
+            char c = expr.charAt(pos);
+            if (c == '+' || c == '-') {
+                sinal = c;
+                pos++;
+            } else if (pos != 0) {
+                throw erro("Expressão inválida em WORD: " + operando);
+            }
+
+            int ini = pos;
+            while (pos < expr.length() && ehCaractereDeTermo(expr.charAt(pos))) {
+                pos++;
+            }
+            if (ini == pos) {
+                throw erro("Expressão inválida em WORD: " + operando);
+            }
+            String termo = expr.substring(ini, pos);
+            int fator = (sinal == '+') ? 1 : -1;
+
+            if (Character.isDigit(termo.charAt(0))) {
+                try {
+                    valor += fator * Long.parseLong(termo);
+                } catch (NumberFormatException ex) {
+                    throw erro("Número inválido em WORD: " + termo);
+                }
+            } else {
+                Optional<SymbolData> sym = symtab.lookup(termo);
+                if (sym.isPresent()) {
+                    valor += (long) fator * sym.get().endereco();
+                    if (sym.get().tipo() == SymbolType.RELATIVE) {
+                        relocLocal += fator;
+                    }
+                } else if (estado.extRefs.contains(termo)) {
+                    externos.add(termo);
+                    sinaisExternos.add(sinal);
+                } else {
+                    throw erro("Símbolo indefinido: " + termo + " (não está na Symtab nem em EXTREF)");
+                }
+            }
+        }
+
+        String modo;
+        if (relocLocal == 0) {
+            modo = "a";
+        } else if (relocLocal == 1) {
+            modo = "r:W24";
+        } else {
+            throw erro("Expressão WORD com relocação inválida (" + operando + "): "
+                    + "símbolos locais relativos precisam resultar em 0 (absoluta) ou +1 (relocável)");
+        }
+
+        for (int k = 0; k < externos.size(); k++) {
+            modulo.addUse(externos.get(k), estado.locctr, "W24", sinaisExternos.get(k));
+        }
+        modulo.addWords(estado.locctr,
+                List.of(new ObjectModule.Word(ObjectModule.hex6((int) valor), modo)));
+    }
+
+    /**
+     * BYTE C'...' / X'..': empacota os bytes em words de 3 bytes (completando com 00),
+     * no mesmo tamanho que Dirtab.handle_BYTE reserva.
+     */
+    private void emitirByte(String operando) {
+        if (operando == null || operando.isBlank()) {
+            throw erro("BYTE exige um operando");
+        }
+        String op = operando.trim();
+        List<Integer> bytes = new ArrayList<>();
+
+        if (op.startsWith("C'") && op.endsWith("'") && op.length() >= 3) {
+            for (char ch : op.substring(2, op.length() - 1).toCharArray()) {
+                bytes.add(ch & 0xFF);
+            }
+        } else if (op.startsWith("X'") && op.endsWith("'") && op.length() >= 3) {
+            String hex = op.substring(2, op.length() - 1);
+            if (hex.length() % 2 != 0) {
+                hex = "0" + hex;
+            }
+            try {
+                for (int k = 0; k < hex.length(); k += 2) {
+                    bytes.add(Integer.parseInt(hex.substring(k, k + 2), 16));
+                }
+            } catch (NumberFormatException ex) {
+                throw erro("BYTE hexadecimal inválido: " + op);
+            }
+        } else if (ehNumero(op)) {
+            bytes.add(Integer.parseInt(op) & 0xFF);
+        } else {
+            throw erro("Operando de BYTE inválido: " + op);
+        }
+
+        List<ObjectModule.Word> words = new ArrayList<>();
+        for (int k = 0; k < bytes.size(); k += 3) {
+            int b0 = bytes.get(k);
+            int b1 = k + 1 < bytes.size() ? bytes.get(k + 1) : 0;
+            int b2 = k + 2 < bytes.size() ? bytes.get(k + 2) : 0;
+            words.add(new ObjectModule.Word(String.format("%02X%02X%02X", b0, b1, b2), "a"));
+        }
+        modulo.addWords(estado.locctr, words);
+    }
+
+    private static boolean ehCaractereDeTermo(char c) {
+        return Character.isLetterOrDigit(c) || c == '_' || c == '$';
+    }
+
+    // ------------------------------------------------------------------ Código objeto
 
     private String gerarCodigoObjeto(InstructionData inst, ParsedLine token, AddressingResult result) {
         if (inst.formato() == 2) {
@@ -195,7 +451,7 @@ public class Montador {
             case "SW" ->
                 9;
             default ->
-                throw new RuntimeException("Registrador inválido: " + reg.trim());
+                throw erro("Registrador inválido: " + reg.trim());
         };
     }
 
@@ -208,9 +464,20 @@ public class Montador {
         }
     }
 
+    // ------------------------------------------------------------------ Saídas
+
+    /** Saída plana (só instruções), como antes — usada pela GUI/VM. */
     public String getCodigoObjeto() {
         return codigoObjeto;
     }
-    
-    
+
+    /** Conteúdo do arquivo objeto relocável (.obj): H, D, U, T, E. */
+    public String getArquivoObjeto() {
+        return arquivoObjeto;
+    }
+
+    /** Grava o .obj em disco (UTF-8). */
+    public void salvarArquivoObjeto(Path destino) throws IOException {
+        Files.write(destino, arquivoObjeto.getBytes(StandardCharsets.UTF_8));
+    }
 }

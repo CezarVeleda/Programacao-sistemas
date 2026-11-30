@@ -1,7 +1,11 @@
 package assembler;
 
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 public class Dirtab {
 
@@ -14,16 +18,31 @@ public class Dirtab {
     public static class EstadoMontador {
         public int locctr;
         public Integer baseRegisterValue;
-        public String programName;
+        public String programName;      // CSNAME (rótulo da diretiva START)
         public int startAddress;
         public boolean isFinished;
 
+        // --- Montagem de módulos relocáveis (Parte 1) ---
+        public int csLength;                          // CSLTH = LOCCTR final - startAddress
+        public String entryLabel;                     // operando opcional do END
+        public final Set<String> extDefs = new LinkedHashSet<>(); // EXTDEF (ordem de declaração)
+        public final Set<String> extRefs = new LinkedHashSet<>(); // EXTREF
+
         public EstadoMontador() {
+            reset();
+        }
+
+        /** Volta tudo ao estado inicial (chamado a cada nova montagem). */
+        public void reset() {
             this.locctr = 0;
             this.baseRegisterValue = null;
             this.programName = "";
             this.startAddress = 0;
             this.isFinished = false;
+            this.csLength = 0;
+            this.entryLabel = null;
+            this.extDefs.clear();
+            this.extRefs.clear();
         }
     }
 
@@ -43,6 +62,25 @@ public class Dirtab {
         tabela.put("BYTE",   this::handle_BYTE);
         tabela.put("BASE",   this::handle_BASE);
         tabela.put("NOBASE", this::handle_NOBASE);
+        tabela.put("EXTDEF", this::handle_EXTDEF);
+        tabela.put("EXTREF", this::handle_EXTREF);
+    }
+
+    /**
+     * Quebra uma lista "S1, S2,S3" em nomes limpos (sem espaços extras e sem itens vazios).
+     */
+    public static List<String> dividirLista(String operando) {
+        List<String> nomes = new ArrayList<>();
+        if (operando == null) {
+            return nomes;
+        }
+        for (String s : operando.split(",")) {
+            String nome = s.trim();
+            if (!nome.isEmpty()) {
+                nomes.add(nome);
+            }
+        }
+        return nomes;
     }
 
     // Handlers das diretivas
@@ -50,14 +88,16 @@ public class Dirtab {
         estado.programName = (rotulo != null && !rotulo.isBlank()) ? rotulo : "NONAME";
         try {
             estado.startAddress = Integer.parseInt(operando.trim(), 16);
-        } catch (NumberFormatException e) {
-            estado.startAddress = 0;
+        } catch (NumberFormatException | NullPointerException e) {
+            estado.startAddress = 0; // padrão quando o operando é omitido/ inválido
         }
         estado.locctr = estado.startAddress;
     }
 
     public void handle_END(EstadoMontador estado, String rotulo, String operando) {
         estado.isFinished = true;
+        estado.csLength = estado.locctr - estado.startAddress; // CSLTH
+        estado.entryLabel = (operando != null && !operando.isBlank()) ? operando.trim() : null;
     }
 
     public void handle_WORD(EstadoMontador estado, String rotulo, String operando) {
@@ -97,6 +137,16 @@ public class Dirtab {
 
     public void handle_NOBASE(EstadoMontador estado, String rotulo, String operando) {
         estado.baseRegisterValue = null;
+    }
+
+    /** EXTDEF s1,s2: guarda os nomes exportados. Não altera LOCCTR. (Idempotente: é um Set.) */
+    public void handle_EXTDEF(EstadoMontador estado, String rotulo, String operando) {
+        estado.extDefs.addAll(dividirLista(operando));
+    }
+
+    /** EXTREF s1,s2: guarda os nomes importados. Não altera LOCCTR. (Idempotente: é um Set.) */
+    public void handle_EXTREF(EstadoMontador estado, String rotulo, String operando) {
+        estado.extRefs.addAll(dividirLista(operando));
     }
 
     // Processamento e busca
