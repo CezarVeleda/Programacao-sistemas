@@ -20,6 +20,12 @@ import java.util.regex.Pattern;
  *
  * Linhas em branco e comentários iniciados por ';' são ignorados.
  * Qualquer linha fora do formato gera LinkerException com o nome do arquivo e o número da linha.
+ *
+ * Módulo com START diferente de 0: o Montador (Parte 1) escreve os endereços de D, U, T e E, e o
+ * conteúdo das words r, já somados ao INICIO (ex.: START 100 gera "T 000100 ..."). A Passagem 1 e
+ * a Passagem 2 (Parte 3) trabalham com endereços contados a partir de 0, então o parser subtrai o
+ * INICIO de tudo isso e devolve o módulo como se fosse START 0. O valor original continua em
+ * ObjectModule.startAddr, só para consulta.
  */
 public class ObjectFileParser {
 
@@ -90,6 +96,9 @@ public class ObjectFileParser {
                     ctx.expectTokens(tok, 4, "D <SIMBOLO> <END_REL> <MODO>");
                     int addr = ctx.hex(tok[2], "END_REL");
                     char mode = ctx.mode(tok[3]);
+                    if (mode == 'r') {
+                        addr = ctx.rebase(addr, startAddr, "símbolo " + tok[1]);
+                    }
                     if (mode == 'r' && addr > length) {
                         throw ctx.error("símbolo " + tok[1] + " fora do segmento (" + hex(addr)
                                 + " > tamanho " + hex(length) + ")");
@@ -98,7 +107,7 @@ public class ObjectFileParser {
                 }
                 case "U" -> {
                     ctx.expectTokens(tok, 5, "U <SIMBOLO> <END_REL> <TIPO> <SINAL>");
-                    int addr = ctx.hex(tok[2], "END_REL");
+                    int addr = ctx.rebase(ctx.hex(tok[2], "END_REL"), startAddr, "uso de " + tok[1]);
                     FieldType type = ctx.fieldType(tok[3]);
                     char sign = ctx.sign(tok[4]);
                     ctx.checkInside(addr, type == FieldType.A20 ? 2 : 1, length, "uso de " + tok[1]);
@@ -108,7 +117,7 @@ public class ObjectFileParser {
                     if (tok.length < 3) {
                         throw ctx.error("esperado T <END_REL> <QTD> <W1>:<M1> ...");
                     }
-                    int addr = ctx.hex(tok[1], "END_REL");
+                    int addr = ctx.rebase(ctx.hex(tok[1], "END_REL"), startAddr, "bloco T");
                     int qtd = ctx.hex(tok[2], "QTD");
                     if (tok.length - 3 != qtd) {
                         throw ctx.error("QTD = " + qtd + " mas o registro tem " + (tok.length - 3) + " words");
@@ -118,14 +127,14 @@ public class ObjectFileParser {
                     for (int w = 3; w < tok.length; w++) {
                         words.add(ctx.word(tok[w]));
                     }
-                    textBlocks.add(new TextBlock(addr, words));
+                    textBlocks.add(new TextBlock(addr, ctx.rebaseWords(words, startAddr)));
                 }
                 case "E" -> {
                     if (tok.length > 2) {
                         throw ctx.error("esperado E [END_EXEC_REL]");
                     }
                     if (tok.length == 2) {
-                        entryPointRel = ctx.hex(tok[1], "END_EXEC_REL");
+                        entryPointRel = ctx.rebase(ctx.hex(tok[1], "END_EXEC_REL"), startAddr, "ponto de entrada");
                         if (entryPointRel >= length) {
                             throw ctx.error("ponto de entrada " + hex(entryPointRel)
                                     + " fora do segmento (tamanho " + hex(length) + ")");
@@ -203,6 +212,44 @@ public class ObjectFileParser {
                 return new AnnotatedWord(value, true, fieldType(parts[2]));
             }
             throw error("word malformada '" + s + "' (esperado HEX:a ou HEX:r:TIPO)");
+        }
+
+        /** Converte um endereço escrito a partir do INICIO para um endereço a partir de 0. */
+        int rebase(int addr, int startAddr, String what) {
+            if (addr < startAddr) {
+                throw error(what + " em " + ObjectFileParser.hex(addr) + " fica antes do INICIO ("
+                        + ObjectFileParser.hex(startAddr) + ")");
+            }
+            return addr - startAddr;
+        }
+
+        /**
+         * Tira o INICIO do campo relocável de cada word r (W24, D12 ou o par de words do A20),
+         * usando o WordBitUtils da Parte 3. Words a ficam como estão.
+         */
+        List<AnnotatedWord> rebaseWords(List<AnnotatedWord> words, int startAddr) {
+            if (startAddr == 0) {
+                return words;
+            }
+            int[] values = new int[words.size()];
+            for (int i = 0; i < values.length; i++) {
+                values[i] = words.get(i).value();
+            }
+            for (int i = 0; i < values.length; i++) {
+                AnnotatedWord w = words.get(i);
+                if (w.relocatable()) {
+                    if (w.type() == FieldType.A20 && i + 1 >= values.length) {
+                        throw error("word r:A20 no fim do bloco T, sem a 2ª word do Formato 4");
+                    }
+                    WordBitUtils.applyDelta(values, i, w.type(), startAddr, '-');
+                }
+            }
+            List<AnnotatedWord> result = new ArrayList<>(values.length);
+            for (int i = 0; i < values.length; i++) {
+                AnnotatedWord w = words.get(i);
+                result.add(new AnnotatedWord(values[i], w.relocatable(), w.type()));
+            }
+            return result;
         }
 
         /** Garante que as words [addr, addr + count) caibam no segmento. */

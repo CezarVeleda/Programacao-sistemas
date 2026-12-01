@@ -59,6 +59,9 @@ public class LinkerPass1Test {
         run("parser: rejeita bloco T/uso fora do segmento", LinkerPass1Test::rejectOutOfSegment);
         run("parser: rejeita entrada fora do segmento", LinkerPass1Test::rejectEntryOutOfSegment);
         run("parser: mensagem cita arquivo e linha", LinkerPass1Test::errorMessageHasLine);
+        run("parser: START != 0 é convertido para base 0", LinkerPass1Test::parseRebasesStart);
+        run("parser: START != 0 igual ao mesmo módulo em START 0", LinkerPass1Test::parseRebaseMatchesStartZero);
+        run("parser: START != 0 rejeita endereço antes do INICIO", LinkerPass1Test::rejectBeforeStart);
         // passagem 1
         run("pass1: exemplo do PDF (offsets)", LinkerPass1Test::pass1Offsets);
         run("pass1: exemplo do PDF (TSG)", LinkerPass1Test::pass1Tsg);
@@ -238,6 +241,62 @@ public class LinkerPass1Test {
         } catch (LinkerException e) {
             check(e.getMessage().startsWith("MOD.obj linha 2:"), "mensagem: " + e.getMessage());
         }
+    }
+
+    // Formato que o Montador da Parte 1 gera para "START 100": tudo somado ao INICIO.
+    static final String START_100_OBJ = """
+            H A 000100 000005
+            D A 000100 r
+            D X 000101 r
+            D K 000064 a
+            U Q 000104 W24 +
+            T 000100 000005 000101:r:W24 3F1001:r:A20 000000:a 032103:r:D12 000000:a
+            E 000101
+            """;
+
+    static void parseRebasesStart() {
+        ObjectModule m = parse(START_100_OBJ);
+        check(m.startAddr() == 0x100, "startAddr original preservado");
+        check(m.definitions().equals(List.of(
+                new DefinitionEntry("A", 0, 'r'),
+                new DefinitionEntry("X", 1, 'r'),
+                new DefinitionEntry("K", 0x64, 'a'))), "D relativos rebaseados, absoluto intacto: " + m.definitions());
+        check(m.uses().equals(List.of(new UseEntry("Q", 4, FieldType.W24, '+'))), "U rebaseado: " + m.uses());
+        check(m.entryPointRel() == 1, "E rebaseado");
+        TextBlock t = m.textBlocks().get(0);
+        check(t.startRelAddr() == 0, "T começa em 0");
+        List<AnnotatedWord> w = t.words();
+        check(w.get(0).equals(new AnnotatedWord(0x000001, true, FieldType.W24)), "W24: 101 - 100 = 1");
+        check(w.get(1).equals(new AnnotatedWord(0x3F1000, true, FieldType.A20)), "A20 1ª word: " + Integer.toHexString(w.get(1).value()));
+        check(w.get(2).equals(new AnnotatedWord(0x000000, false, null)), "A20 2ª word");
+        check(w.get(3).equals(new AnnotatedWord(0x032003, true, FieldType.D12)), "D12: 103 - 100 = 3");
+        check(w.get(4).equals(new AnnotatedWord(0, false, null)), "word a intacta");
+    }
+
+    static void parseRebaseMatchesStartZero() {
+        ObjectModule zero = parse("""
+                H A 000000 000003
+                D L 000001 r
+                T 000000 000003 000002:r:W24 3F1000:r:A20 000000:a
+                E 000001
+                """);
+        ObjectModule cem = parse("""
+                H A 000100 000003
+                D L 000101 r
+                T 000100 000003 000102:r:W24 3F1001:r:A20 000000:a
+                E 000101
+                """);
+        check(zero.definitions().equals(cem.definitions()), "D");
+        check(zero.textBlocks().equals(cem.textBlocks()), "T");
+        check(zero.entryPointRel().equals(cem.entryPointRel()), "E");
+    }
+
+    static void rejectBeforeStart() {
+        rejects("H A 000100 000002\nT 0000FF 000001 000000:a\nE\n");
+        rejects("H A 000100 000002\nD X 000050 r\nE\n");
+        rejects("H A 000100 000002\nE 000000\n");
+        // A20 relocável sem a 2ª word no mesmo bloco
+        rejects("H A 000100 000002\nT 000100 000001 3F1001:r:A20\nE\n");
     }
 
     // ---- passagem 1 ----
