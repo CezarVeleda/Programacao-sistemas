@@ -23,6 +23,33 @@ public class MaquinaSic implements  Maquina {
         
         resetar();
     }
+
+    @Override
+    public int getMemorySizeWords() {
+        return memory.length / 3;
+    }
+
+    @Override
+    public void carregarPalavra(int wordAddress, int word24) {
+        if (wordAddress < 0 || wordAddress >= getMemorySizeWords()) {
+            throw new IllegalArgumentException(
+                "Endereço de memória fora dos limites: " + wordAddress
+                + " (válido: 0.." + (getMemorySizeWords() - 1) + ")"
+            );
+        }
+        writeMemoryWord(wordAddress, word24 & 0xFFFFFF);
+    }
+
+    @Override
+    public void setPC(int pcAddress) {
+        if (pcAddress < 0 || pcAddress >= getMemorySizeWords()) {
+            throw new IllegalArgumentException(
+                "PC fora dos limites da memória: " + pcAddress
+                + " (válido: 0.." + (getMemorySizeWords() - 1) + ")"
+            );
+        }
+        registradores[8].setIntVal(pcAddress);
+    }
     
     @Override
     public void run() {
