@@ -130,28 +130,23 @@ public class PipelineRunner {
      * INTEGRAÇÃO FINAL COM AS PARTES 2 E 3 (descomente quando o pacote linker
      * estiver completo com ObjectFileParser, LinkerPass1, MapFileWriter,
      * LinkerPass2 e ExecutableFileWriter):
-     * =========================================================================
-     *
-     * public PipelineResult runPipeline(List<Path> asmFiles, int progAddr, Path outputDir, Maquina vm)
-     *         throws IOException {
-     *     return runPipeline(asmFiles, progAddr, outputDir, vm, defaultLinkerStage());
-     * }
-     *
-     * public static LinkerStage defaultLinkerStage() {
-     *     return (objFiles, mapOutput, exeOutput) -> {
-     *         linker.ObjectFileParser objParser = new linker.ObjectFileParser();
-     *         List<linker.ObjectModule> modules = new ArrayList<>();
-     *         for (Path objPath : objFiles) {
-     *             modules.add(objParser.parse(objPath));
-     *         }
-     *
-     *         linker.Pass1Result pass1 = new linker.LinkerPass1().run(modules);
-     *         new linker.MapFileWriter().write(pass1, mapOutput);
-     *
-     *         ExecutableImage image = new linker.LinkerPass2().run(pass1);
-     *         new linker.ExecutableFileWriter().write(image, exeOutput);
-     *         return image;
-     *     };
-     * }
-     */
+      =========================================================================
+    */
+    public PipelineResult runPipeline(List<Path> asmFiles, int progAddr, Path outputDir, Maquina vm) throws IOException {
+        return runPipeline(asmFiles, progAddr, outputDir, vm, defaultLinkerStage());
+    }
+    
+    public static LinkerStage defaultLinkerStage() {
+        return (objFiles, mapOutput, exeOutput) -> {
+            linker.ObjectFileParser objParser = new linker.ObjectFileParser();
+            List<linker.ObjectModule> modules = objParser.parseFiles(objFiles);
+        
+            linker.Pass1Result pass1 = new linker.LinkerPass1().run(modules);
+            new linker.MapFileWriter().write(pass1, mapOutput);
+        
+            ExecutableImage image = new linker.LinkerPass2().link(pass1);
+            new linker.ExecutableFileWriter().write(image, exeOutput);
+            return image;
+        };
+    }
 }

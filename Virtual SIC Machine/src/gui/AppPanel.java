@@ -7,6 +7,13 @@ import javax.swing.filechooser.FileNameExtensionFilter;
 import virtualmachine.MaquinaSic;
 import assembler.Montador;
 
+//emergency
+import main.PipelineRunner;
+import java.io.File;
+import java.nio.file.Path;
+import java.util.Arrays;
+import java.util.List;
+
 public class AppPanel extends JPanel {
 
     EUserState currentState = EUserState.CLEAN_STATE;
@@ -85,6 +92,13 @@ public class AppPanel extends JPanel {
         JMenuItem exportFileResultItem = new JMenuItem("Exportar resultado");
         fileMenu.add(loadFileItem);
         fileMenu.add(exportFileResultItem);
+        
+        //
+        JMenuItem linkAndLoadItem = new JMenuItem("Ligar e Carregar módulos (.asm)");
+        JMenuItem loadExeItem = new JMenuItem("Carregar executável (.exe)");
+        fileMenu.addSeparator();
+        fileMenu.add(linkAndLoadItem);
+        fileMenu.add(loadExeItem);
 
         compileMenu = new JMenu("Compilar");
         JMenuItem compileItem = new JMenuItem("Compilar código de máquina");
@@ -214,6 +228,10 @@ public class AppPanel extends JPanel {
         });
 
         exitItem.addActionListener(e -> System.exit(0));
+        
+        //
+        linkAndLoadItem.addActionListener(e -> ligarECarregarModulos());
+        loadExeItem.addActionListener(e -> carregarExecutavel());
     }
 
     private void openFile() {
@@ -289,5 +307,148 @@ public class AppPanel extends JPanel {
         executionPanel.setSecondaryPanelsBackground(Palette.SECONDARY.getColor(currentPalette));
         executionPanel.setTablesBackground(Palette.PRIMARY.getColor(currentPalette));
     }
+    
+    //emergency
+    private void ligarECarregarModulos() {
+        JFileChooser chooser = criarFileChooser("Arquivos Assembly (*.asm, *.txt)", true, "asm", "txt");
+        if (chooser.showOpenDialog(this) != JFileChooser.APPROVE_OPTION) {
+            return;
+        }
+    
+        File[] selectedFiles = chooser.getSelectedFiles();
+        if (selectedFiles == null || selectedFiles.length == 0) {
+            return;
+        }
+    
+        Integer progAddr = solicitarProgAddr();
+        if (progAddr == null) {
+            return;
+        }
+    
+        try {
+            List<Path> asmPaths = Arrays.stream(selectedFiles)
+                    .map(File::toPath)
+                    .toList();
+        
+            Path outputDir = selectedFiles[0].toPath().getParent().resolve("saida_gui");
 
+            // Garante memória zerada, L = -1 (sentinela) e executionEnded = false antes do loader
+            sicMachine.resetar();
+        
+            PipelineRunner runner = new PipelineRunner();
+            PipelineRunner.PipelineResult result = runner.runPipeline(
+                    asmPaths,
+                    progAddr,
+                    outputDir,
+                    sicMachine
+            );
+
+            // Destrava o menu Maquina (Rodar / Passo / Reiniciar) e atualiza o painel de status
+            currentState = EUserState.CODE_COMPILED_STATE;
+
+            JOptionPane.showMessageDialog(
+                    this,
+                    String.format(
+                            "Ligação e carga concluídas!%n"
+                            + "Módulos: %d%n"
+                            + "Endereço base (progAddr): #%04X%n"
+                            + "Mapa gerado: %s%n"
+                            + "Executável gerado: %s%n"
+                            + "LoadResult: %s",
+                            asmPaths.size(),
+                            progAddr,
+                            result.mapFile().getFileName(),
+                            result.executableFile().getFileName(),
+                            result.loadResult()
+                    ),
+                   "Ligador / Carregador",
+                    JOptionPane.INFORMATION_MESSAGE
+            );
+        } catch (Exception ex) {
+            JOptionPane.showMessageDialog(
+                    this,
+                    "Erro ao ligar/carregar módulos:\n" + ex.getMessage(),
+                    "Erro no Pipeline",
+                    JOptionPane.ERROR_MESSAGE
+            );
+        }
+    }
+    
+    private void carregarExecutavel() {
+        JFileChooser chooser = criarFileChooser("Executável SIC/XE (*.exe)", false, "exe");
+        if (chooser.showOpenDialog(this) != JFileChooser.APPROVE_OPTION) {
+            return;
+        }
+    
+        Integer progAddr = solicitarProgAddr();
+        if (progAddr == null) {
+            return;
+        }
+
+        try {
+            Path exePath = chooser.getSelectedFile().toPath();
+        
+            sicMachine.resetar();
+        
+            PipelineRunner runner = new PipelineRunner();
+            var loadResult = runner.loadExecutable(exePath, progAddr, sicMachine);
+        
+            currentState = EUserState.CODE_COMPILED_STATE;
+        
+            JOptionPane.showMessageDialog(
+                    this,
+                    String.format(
+                            "Executável carregado em #%04X!%nLoadResult: %s",
+                            progAddr,
+                            loadResult
+                    ),
+                    "Carregador",
+                    JOptionPane.INFORMATION_MESSAGE
+            );
+        } catch (Exception ex) {
+            JOptionPane.showMessageDialog(
+                    this,
+                    "Erro ao carregar executável:\n" + ex.getMessage(),
+                    "Erro no Carregador",
+                    JOptionPane.ERROR_MESSAGE
+            );
+        }
+    }
+    
+    private JFileChooser criarFileChooser(String descricao, boolean multiSelect, String... extensoes) {
+        File baseDir = new File(System.getProperty("user.home"), "Desktop");
+        JFileChooser chooser = new JFileChooser(baseDir);
+        chooser.setMultiSelectionEnabled(multiSelect);
+        chooser.setFileFilter(new FileNameExtensionFilter(descricao, extensoes));
+        chooser.setAcceptAllFileFilterUsed(true);
+        return chooser;
+    }
+
+    private Integer solicitarProgAddr() {
+        String input = JOptionPane.showInputDialog(
+                this,
+                "Informe o endereço inicial de carga (PROGADDR em hexadecimal, ex: 0100):",
+                "0100"
+        );
+        if (input == null) {
+            return null; // Cancelado pelo usuário
+        }
+    
+        String limpo = input.trim().replace("#", "").replace("0x", "").replace("0X", "");
+        try {
+            int addr = Integer.parseInt(limpo, 16);
+            if (addr < 0 || addr >= sicMachine.getMemorySizeWords()) {
+                throw new IllegalArgumentException("Fora dos limites da memória.");
+            }
+            return addr;
+        } catch (Exception ex) {
+            JOptionPane.showMessageDialog(
+                    this,
+                    "Endereço inválido. Digite um valor hexadecimal entre 0000 e 0FFE.",
+                    "Endereço inválido",
+                    JOptionPane.ERROR_MESSAGE
+            );
+            return null;
+        }
+    }
 }
