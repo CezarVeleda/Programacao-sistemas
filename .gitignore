@@ -3,3 +3,5 @@
 /Virtual SIC Machine/dist/
 .vscode/
 *.class
+.DS_Store
+drive-download-*/
