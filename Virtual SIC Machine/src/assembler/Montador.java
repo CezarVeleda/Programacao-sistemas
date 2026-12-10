@@ -8,6 +8,9 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Optional;
+import java.util.Set;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 public class Montador {
 
@@ -22,6 +25,9 @@ public class Montador {
     private String codigoObjeto = "";
     /** Saída relocável (.obj) com H/D/U/T/E. */
     private String arquivoObjeto = "";
+
+    /** Reconhecidas pelo analisador léxico, mas sem implementação: falham em vez de serem ignoradas. */
+    private static final Set<String> DIRETIVAS_NAO_SUPORTADAS = Set.of("ORG", "CSECT", "LTORG", "USE");
 
     private int numeroLinha;
 
@@ -87,6 +93,15 @@ public class Montador {
                 continue;
             }
 
+            if (token.isDirective() && DIRETIVAS_NAO_SUPORTADAS.contains(op)) {
+                throw erro("Diretiva não suportada: " + op);
+            }
+
+            if (token.isDirective() && op.equals("EQU")) {
+                definirEqu(token);
+                continue;
+            }
+
             if (temRotulo) {
                 symtab.define(token.label(), estado.locctr, SymbolType.RELATIVE);
             }
@@ -110,6 +125,48 @@ public class Montador {
 
         // CSLTH (também calculado no END; aqui cobre programas sem END)
         estado.csLength = estado.locctr - estado.startAddress;
+    }
+
+    private static final Pattern EXPRESSAO_EQU =
+            Pattern.compile("^(\\*|\\d+|[A-Za-z_$][A-Za-z0-9_$]*)([+-]\\d+)?$");
+
+    /**
+     * EQU valor | * | SIMBOLO [+/- N]. O símbolo usado precisa estar definido antes do EQU.
+     * Número gera símbolo absoluto; '*' e símbolos relativos geram símbolo relativo.
+     */
+    private void definirEqu(ParsedLine token) {
+        if (token.label() == null || token.label().isEmpty()) {
+            throw erro("EQU exige um rótulo");
+        }
+        String operando = token.operand() == null ? "" : token.operand().replaceAll("\\s+", "");
+        Matcher m = EXPRESSAO_EQU.matcher(operando);
+        if (!m.matches()) {
+            throw erro("Operando de EQU inválido: " + token.operand());
+        }
+
+        String termo = m.group(1);
+        int deslocamento = m.group(2) == null ? 0 : Integer.parseInt(m.group(2));
+        int valor;
+        SymbolType tipo;
+        if (termo.equals("*")) {
+            valor = estado.locctr;
+            tipo = SymbolType.RELATIVE;
+        } else if (Character.isDigit(termo.charAt(0))) {
+            valor = Integer.parseInt(termo);
+            tipo = SymbolType.ABSOLUTE;
+        } else {
+            Optional<SymbolData> ref = symtab.lookup(termo);
+            if (ref.isEmpty()) {
+                throw erro("EQU: o símbolo '" + termo + "' precisa estar definido antes do EQU");
+            }
+            valor = ref.get().endereco();
+            tipo = ref.get().tipo();
+        }
+        valor += deslocamento;
+        if (valor < 0) {
+            throw erro("EQU resultou em valor negativo (" + valor + ")");
+        }
+        symtab.define(token.label(), valor, tipo);
     }
 
     /** Um símbolo não pode ser ao mesmo tempo EXTREF e definido neste módulo. */
@@ -170,7 +227,9 @@ public class Montador {
 
                 } else if (token.i() && !token.n() && ehNumero(operando)) {
                     // Imediato numérico (#5): p=0 e b=0, valor absoluto
-                    result = new AddressingResult(Integer.parseInt(operando), false, false, token.e());
+                    int valorImediato = Integer.parseInt(operando);
+                    verificarImediato(valorImediato, token.e());
+                    result = new AddressingResult(valorImediato, false, false, token.e());
 
                 } else if (ehNumero(operando)) {
                     result = resolver.resolveAddressing(
@@ -179,7 +238,11 @@ public class Montador {
                 } else {
                     Optional<SymbolData> symOpt = symtab.lookup(operando);
 
-                    if (symOpt.isPresent()) {
+                    if (symOpt.isPresent() && symOpt.get().tipo() == SymbolType.ABSOLUTE) {
+                        // Símbolo absoluto (EQU numérico): nunca é PC-relativo, não muda com a relocação
+                        result = resolverAbsoluto(symOpt.get().endereco(), token);
+
+                    } else if (symOpt.isPresent()) {
                         // Símbolo local
                         result = resolver.resolveAddressing(
                                 symOpt.get().endereco(), estado.locctr, estado.baseRegisterValue, token.e());
@@ -240,7 +303,16 @@ public class Montador {
             }
             case "WORD" -> emitirWord(token.operand());
             case "BYTE" -> emitirByte(token.operand());
-            case "RESW", "RESB" -> modulo.closeTextRecord(); // encerra T, sem words zeradas
+            case "RESW", "RESB" -> {
+                modulo.closeTextRecord(); // encerra T, sem words zeradas
+                // Na saída plana (GUI/VM) a memória precisa existir: words zeradas
+                int quantidade = Integer.parseInt(token.operand().trim());
+                int palavras = op.equals("RESW") ? quantidade : (int) Math.ceil(quantidade / 3.0);
+                for (int k = 0; k < palavras; k++) {
+                    codigoObjeto += "000000\n";
+                }
+            }
+            case "EQU" -> { } // já resolvido na passagem 1
             case "END" -> {
                 String entry = token.operand() == null ? "" : token.operand().trim();
                 if (!entry.isEmpty()) {
@@ -260,6 +332,50 @@ public class Montador {
         }
 
         dirtab.executar(token.operation(), estado, token.label(), token.operand());
+
+        if (op.equals("BASE")) {
+            resolverBaseComRotulo(token.operand());
+        }
+    }
+
+    /** BASE LABEL: o Dirtab só entende número; o rótulo é resolvido aqui, com a Symtab pronta. */
+    private void resolverBaseComRotulo(String operando) {
+        String nome = operando == null ? "" : operando.trim();
+        if (nome.isEmpty() || ehNumero(nome)) {
+            return;
+        }
+        Optional<SymbolData> sym = symtab.lookup(nome);
+        if (sym.isEmpty()) {
+            throw erro("BASE: o símbolo '" + nome + "' não está definido neste módulo");
+        }
+        estado.baseRegisterValue = sym.get().endereco();
+    }
+
+    /**
+     * Imediato do formato 3: 12 bits SEM sinal (0..4095), pois a VM o trata como endereço/valor
+     * direto. Negativos e valores maiores exigem o formato 4 (20 bits com sinal).
+     */
+    private void verificarImediato(int valor, boolean formato4) {
+        int min = formato4 ? -(1 << 19) : 0;
+        int max = formato4 ? (1 << 19) - 1 : 4095;
+        if (valor < min || valor > max) {
+            throw erro("Imediato " + valor + " fora da faixa [" + min + ".." + max + "] do formato "
+                    + (formato4 ? "4" : "3; use o formato 4 (+)"));
+        }
+    }
+
+    private AddressingResult resolverAbsoluto(int valor, ParsedLine token) {
+        if (token.i() && !token.n()) {
+            verificarImediato(valor, token.e());
+            return new AddressingResult(valor, false, false, token.e());
+        }
+        if (token.e()) {
+            return new AddressingResult(valor & 0xFFFFF, false, false, true);
+        }
+        if (valor > 4095) {
+            throw erro("Símbolo absoluto " + valor + " fora do alcance de 12 bits; use o formato 4 (+)");
+        }
+        return new AddressingResult(valor, false, false, false);
     }
 
     // ------------------------------------------------------------------ WORD / BYTE
@@ -337,6 +453,7 @@ public class Montador {
         }
         modulo.addWords(estado.locctr,
                 List.of(new ObjectModule.Word(ObjectModule.hex6((int) valor), modo)));
+        codigoObjeto += ObjectModule.hex6((int) valor) + "\n";
     }
 
     /**
@@ -378,6 +495,7 @@ public class Montador {
             int b1 = k + 1 < bytes.size() ? bytes.get(k + 1) : 0;
             int b2 = k + 2 < bytes.size() ? bytes.get(k + 2) : 0;
             words.add(new ObjectModule.Word(String.format("%02X%02X%02X", b0, b1, b2), "a"));
+            codigoObjeto += String.format("%02X%02X%02X", b0, b1, b2) + "\n";
         }
         modulo.addWords(estado.locctr, words);
     }
@@ -392,11 +510,12 @@ public class Montador {
         if (inst.formato() == 2) {
             int r1 = 0;
             int r2 = 0;
+            boolean ehShift = inst.opcode() == 0xA4 || inst.opcode() == 0xA8; // SHIFTL / SHIFTR
             if (token.operand() != null && !token.operand().isEmpty()) {
                 String[] regs = token.operand().split(",");
                 r1 = getRegisterNumber(regs[0]);
                 if (regs.length > 1) {
-                    r2 = getRegisterNumber(regs[1]);
+                    r2 = ehShift ? getShiftCount(regs[1]) : getRegisterNumber(regs[1]);
                 }
             }
             // Adiciona o preenchimento "00" no final para ocupar a palavra inteira (6 hexadecimais)
@@ -425,6 +544,20 @@ public class Montador {
             int terceiroByte = disp & 0xFF;
             return String.format("%02X%02X%02X", primeiroByte, segundoByte, terceiroByte);
         }
+    }
+
+    /** SHIFTL/SHIFTR r1,n: n vai de 1 a 16 e é gravado como n-1 (convenção do Beck). */
+    private int getShiftCount(String texto) {
+        int n;
+        try {
+            n = Integer.parseInt(texto.trim());
+        } catch (NumberFormatException e) {
+            throw erro("Quantidade de deslocamento inválida: " + texto.trim());
+        }
+        if (n < 1 || n > 16) {
+            throw erro("Quantidade de deslocamento fora de 1..16: " + n);
+        }
+        return n - 1;
     }
 
     private int getRegisterNumber(String reg) {
