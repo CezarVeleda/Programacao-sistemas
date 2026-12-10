@@ -17,6 +17,8 @@ public class MacroProcessor {
     private DefTab defTab;
     private ArgTab argTab;
     private Stack<Integer> defTabPointers;
+    /** Rótulo da linha de chamada, ainda não escrito: vai para a primeira linha expandida. */
+    private String pendingLabel;
 
     public MacroProcessor() {
         this.expanding = false;
@@ -33,13 +35,18 @@ public class MacroProcessor {
         }
 
         int startIndex = defTab.getCurrentSize();
-        namTab.addMacro(macroName, startIndex);
+        if (expanding && namTab.contains(macroName)) {
+            // Macro aninhada: cada expansão da macro externa a define de novo
+            namTab.redefineMacro(macroName, startIndex);
+        } else {
+            namTab.addMacro(macroName, startIndex);
+        }
 
         Map<String, String> formalParamsMap = buildFormalParamsMap(initialLine.getOperands());
         int level = 1;
 
         while (level > 0) {
-            String rawLine = input.readLine();
+            String rawLine = nextDefinitionLine(input);
             if (rawLine == null) {
                 throw new IllegalStateException("Erro: Fim de arquivo inesperado antes do MEND da macro " + macroName);
             }
@@ -59,6 +66,21 @@ public class MacroProcessor {
 
         int endIndex = defTab.getCurrentSize() - 1;
         namTab.setEndIndex(macroName, endIndex);
+    }
+
+    /**
+     * Próxima linha de uma definição de macro. Durante uma expansão a definição aninhada vem
+     * da DEFTAB (com os argumentos já substituídos), não do arquivo de entrada. Aqui não se
+     * aplica a regra de parada no MEND: o MEND da definição interna não encerra a expansão.
+     */
+    private String nextDefinitionLine(BufferedReader input) throws IOException {
+        if (!expanding) {
+            return input.readLine();
+        }
+        int pointer = defTabPointers.pop();
+        String rawDefLine = defTab.getLine(pointer);
+        defTabPointers.push(pointer + 1);
+        return argTab.substitute(rawDefLine);
     }
 
     public void expand(ParsedLine callLine) {
@@ -121,7 +143,7 @@ public class MacroProcessor {
 
             ParsedLine parsedSubLine = new ParsedLine(substitutedLine);
 
-            // Condição de Parada
+            // Condição de Parada: o MEND encerra a expansão e não vai para a saída
             if ("MEND".equalsIgnoreCase(parsedSubLine.getOpcode())) {
                 defTabPointers.pop(); 
                 argTab.popContext();  
@@ -129,6 +151,7 @@ public class MacroProcessor {
                 if (defTabPointers.isEmpty()) {
                     this.expanding = false; // Altera expanding para false se a pilha ficar vazia
                 }
+                return getLine(input);
             }
 
             // Retorna a linha processada
@@ -152,6 +175,8 @@ public class MacroProcessor {
     public void process(BufferedReader input, java.io.BufferedWriter output) throws IOException {
         ParsedLine currentLine;
 
+        pendingLabel = null;
+
         // Enquanto a linha retornada por getLine(input) não for nula
         while ((currentLine = getLine(input)) != null) {
             String opcode = currentLine.getOpcode();
@@ -168,13 +193,40 @@ public class MacroProcessor {
             } 
             
             else if (namTab.contains(opcode)) {
+                if (currentLine.hasLabel()) {
+                    flushPendingLabel(output);
+                    pendingLabel = currentLine.getLabel();
+                }
                 expand(currentLine);
             } 
             
             else {
-                output.write(currentLine.reconstructLine());
-                output.newLine(); // Garante a quebra de linha no arquivo de destino
+                writeLine(currentLine, output);
             }
+        }
+        flushPendingLabel(output); // chamada de macro sem corpo: o rótulo ainda precisa existir
+    }
+
+    /** Escreve a linha; se houver rótulo pendente de uma chamada de macro, ele vai nesta linha. */
+    private void writeLine(ParsedLine line, BufferedWriter output) throws IOException {
+        if (pendingLabel != null) {
+            if (!line.hasLabel()) {
+                line = new ParsedLine(pendingLabel + " " + line.reconstructLine().strip());
+                pendingLabel = null;
+            } else {
+                flushPendingLabel(output);
+            }
+        }
+        output.write(line.reconstructLine());
+        output.newLine(); // Garante a quebra de linha no arquivo de destino
+    }
+
+    /** Sem linha para receber o rótulo da chamada, ele vira "ROTULO EQU *". */
+    private void flushPendingLabel(BufferedWriter output) throws IOException {
+        if (pendingLabel != null) {
+            output.write(new ParsedLine(pendingLabel + " EQU *").reconstructLine());
+            output.newLine();
+            pendingLabel = null;
         }
     }
 }

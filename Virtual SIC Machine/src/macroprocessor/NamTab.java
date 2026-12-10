@@ -44,6 +44,22 @@ public class NamTab {
     }
 
     /**
+     * Registers a macro, replacing any previous definition with the same name. Used when a
+     * macro defined inside another macro is defined again by each expansion of the outer one.
+     *
+     * @throws IllegalArgumentException if the name is null/blank or the index is negative
+     */
+    public void redefineMacro(String name, int start) {
+        if (name == null || name.isBlank()) {
+            throw new IllegalArgumentException("Macro name must not be null or blank");
+        }
+        if (start < 0) {
+            throw new IllegalArgumentException("Macro start index must not be negative: " + start);
+        }
+        table.put(name, new MacroInfo(start));
+    }
+
+    /**
      * Sets the last DEFTAB line (the MEND) of a registered macro.
      *
      * @throws IllegalArgumentException if the macro is unknown or end < start
