@@ -47,7 +47,7 @@ caso específico; **B** = higiene / risco.
 - **Sintoma:** `0x800000 << 1` dá 0 (devia ser 1); `0xABCDEF << 4` dá `BCDEF0` (devia ser `BCDEFA`).
 - **Causa:** `shiftl` usa `(val << n) & 0xFFFFFF` (lógico). Pelo Beck (e pelo enunciado) é rotação circular.
 - **Origem:** `1181d71` (JBCplay, 13/11), commit "correcoes no ciclo de execucao…" que reescreveu o arquivo e trocou o `shiftl` sem avisar na mensagem.
-- **Evidência:** `TestesGrupo4` (do Cezar) → `51 OK, 4 falhas`. Esse teste **não está no repositório**, por isso ninguém viu.
+- **Evidência:** `TestesGrupo4` (Grupo 4) → `51 OK, 4 falhas`. Esse teste **não está no repositório**, por isso ninguém viu.
 
 ### NF-05 (A) Imediato de 12 bits: VM lê 2048..4095 como negativo; Montador não valida faixa
 - **Sintoma 1:** `LDA #3000` → A = `FFFFFBB8` (−1096). `LDB #5000` → montado como `0388` (904) sem aviso.
@@ -85,13 +85,13 @@ caso específico; **B** = higiene / risco.
 
 ### NF-11 (B) `tix` (Grupo 3) compara antes de truncar a 24 bits
 - **Sintoma:** com X = `0x7FFFFF`, o `+1` vira `+8388608` no `int` Java, mas o registrador guarda −8388608; o CC sai errado.
-- **Origem:** Grupo 3. É o mesmo bug que o Cezar achou e corrigiu no `TIXR`.
+- **Origem:** Grupo 3. É o mesmo bug já corrigido no `TIXR` (Grupo 4).
 
 ### NF-12 (B) Higiene do repositório e cobertura de testes
 - **17 arquivos `.class`** versionados em `src/assembler/` (`4f7585c`, JuanItu). O `.gitignore` só cobre `build/` e `dist/`.
 - `ParsedLineTest.java` está em `src/` (`78755be`), fora de `test/`.
 - `PipelineRunner` ainda tem o comentário "descomente quando o pacote linker estiver completo" sobre código que já está descomentado.
-- **Nenhum teste** para: MacroProcessor, Montador, VM (o `TestesGrupo4` está só na pasta do Cezar, com `import VirtualMachine…` antigo), Loader e Pipeline.
+- **Nenhum teste** para: MacroProcessor, Montador, VM (o `TestesGrupo4` ficava fora do repositório, com `import VirtualMachine…` antigo), Loader e Pipeline.
 - `build.xml`/NetBeans: **não verificado** (não há `ant` instalado nesta máquina). O build manual com `javac` funciona.
 
 ## 3. Resumo por autor/commit (para o vídeo, sem apontar dedo)
@@ -105,5 +105,3 @@ caso específico; **B** = higiene / risco.
 | `4f7585c` Parte 1 | JuanItu | NF-06 (não corrigiu a saída plana), NF-12 (`.class`) |
 | `5c17d96` / `f453a4c` / `15f0c6b` | grupo | contexto do NF-03 |
 | Grupo 3 (`tix`) | grupo | NF-11 |
-
-A Parte 2 do Cezar (`a03f03e`, `9a76151`) **não** aparece em nenhum defeito: 38/38 testes e o ponta a ponta confere.

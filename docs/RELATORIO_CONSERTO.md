@@ -41,7 +41,7 @@ Para rodar tudo: `cd "Virtual SIC Machine" && ./run-tests.sh`
 - 17 `.class` removidos do índice do git (`git rm --cached`) e `*.class` no `.gitignore`.
 - `ParsedLineTest` movido de `src/` para `test/macroprocessor/`.
 - Comentário obsoleto do `PipelineRunner` ("descomente quando…") removido.
-- `TestesGrupo4` (do Cezar) entrou no repositório em `test/virtualmachine/` (pacote e import corrigidos).
+- `TestesGrupo4` (Grupo 4) entrou no repositório em `test/virtualmachine/` (pacote e import corrigidos).
 - Novos: `MacroProcessorTest` (9), `MontadorTest` (16), `MaquinaSicTest` (10), `PipelineTest` (9, ponta a ponta com MAIN+MATH em `0x10`, `0x100` e `0x900`, ordem invertida, macro, dados, EQU+SHIFTL, erro de montagem, carga fora da memória) e `run-tests.sh`.
 
 ## Verificação
