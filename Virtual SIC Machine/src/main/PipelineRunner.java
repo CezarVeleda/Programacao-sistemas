@@ -125,13 +125,7 @@ public class PipelineRunner {
         return (dot > 0) ? fileName.substring(0, dot) : fileName;
     }
 
-    /*
-     * =========================================================================
-     * INTEGRAÇÃO FINAL COM AS PARTES 2 E 3 (descomente quando o pacote linker
-     * estiver completo com ObjectFileParser, LinkerPass1, MapFileWriter,
-     * LinkerPass2 e ExecutableFileWriter):
-      =========================================================================
-    */
+    /** Cadeia completa com o ligador padrão (Partes 2 e 3). */
     public PipelineResult runPipeline(List<Path> asmFiles, int progAddr, Path outputDir, Maquina vm) throws IOException {
         return runPipeline(asmFiles, progAddr, outputDir, vm, defaultLinkerStage());
     }
