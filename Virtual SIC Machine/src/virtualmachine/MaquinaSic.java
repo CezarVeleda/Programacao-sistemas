@@ -12,6 +12,8 @@ public class MaquinaSic implements  Maquina {
     byte[] memory;
     private boolean executionEnded = true;
     private static final int ENDERECO_SENTINELA = -1;
+    /** Evita que um laço infinito do programa simulado trave a interface para sempre. */
+    private static final int MAX_STEPS_PER_RUN = 1_000_000;
 
     public MaquinaSic() {
         memory = new byte[4095 * 3];
@@ -53,7 +55,14 @@ public class MaquinaSic implements  Maquina {
     
     @Override
     public void run() {
+        int steps = 0;
         while (!executionEnded) {
+            if (++steps > MAX_STEPS_PER_RUN) {
+                System.err.println("Erro: limite de " + MAX_STEPS_PER_RUN
+                        + " passos atingido (possível laço infinito). Execução interrompida.");
+                executionEnded = true;
+                return;
+            }
             step();
         }
     }
@@ -81,7 +90,14 @@ public class MaquinaSic implements  Maquina {
         // Como o endereçamento é por palavra, o PC avança apenas 1 unidade por padrão
         registradores[8].setIntVal(pcValue + 1); 
     
-        compute(instruction);
+        try {
+            compute(instruction);
+        } catch (RuntimeException e) {
+            // Falha do programa simulado (endereço inválido, opcode desconhecido...): encerra
+            // a execução em vez de derrubar a interface.
+            System.err.println("Erro na instrução em PC=" + pcValue + ": " + e.getMessage());
+            executionEnded = true;
+        }
     }
     
     @Override
@@ -188,6 +204,8 @@ public class MaquinaSic implements  Maquina {
             case (byte)0x94 -> subr(ins);
             case (byte)0x2C, (byte)0x2D, (byte)0x2E, (byte)0x2F -> tix(ins);
             case (byte)0xB8 -> tixr(ins);
+            default -> throw new IllegalStateException(
+                    String.format("Opcode desconhecido: 0x%02X", ins[0] & 0xFF));
         }
     }
     
@@ -197,12 +215,21 @@ public class MaquinaSic implements  Maquina {
         return (ins[0] & 0x01) != 0 && (ins[0] & 0x02) == 0;
     }
 
+    private void checkAddress(int wordAddress) {
+        if (wordAddress < 0 || wordAddress >= getMemorySizeWords()) {
+            throw new IllegalStateException("Endereço de memória fora dos limites: " + wordAddress
+                    + " (válido: 0.." + (getMemorySizeWords() - 1) + ")");
+        }
+    }
+
     private void writeMemoryWord(int targetAddress, int value) {
+        checkAddress(targetAddress);
         // Agora delega completamente para o DataUtils gravar direto na array original
         DataUtils.writeInt24ToMemory(value, memory, targetAddress * 3);
     }
     
     private int readMemoryWord(int targetAddress) {
+        checkAddress(targetAddress);
         // Utiliza versão Signed (numérica) para matemática padrão
         return DataUtils.bytes24ToIntSigned(memory, targetAddress * 3);
     }
@@ -260,7 +287,9 @@ public class MaquinaSic implements  Maquina {
         int disp = ((ins[1] & 0x0F) << 8) | (ins[2] & 0xFF);
 
         if (e) {
-            byte format4Byte = memory[registradores[8].getIntVal() * 3];
+            int extWordAddress = registradores[8].getIntVal();
+            checkAddress(extWordAddress);
+            byte format4Byte = memory[extWordAddress * 3];
             disp = (disp << 8) | (format4Byte & 0xFF);
             registradores[8].setIntVal(registradores[8].getIntVal() + 1);
         }
@@ -270,12 +299,16 @@ public class MaquinaSic implements  Maquina {
         if (!n && !i) {
             targetAddress = ((ins[1] & 0x7F) << 8) | (ins[2] & 0xFF);
         } else {
-            // Verifica se é imediato puro (i=1, n=0) sem base e sem PC
-            boolean isNegativeImmediate = (i && !n && !p && !b); 
-            
-            // Extensão de sinal para PC Relativo ou Imediato Negativo (somente se não for Formato 4)
-            if (!e && (p || isNegativeImmediate) && (disp & 0x800) != 0) {
+            boolean isImmediatePure = (i && !n && !p && !b);
+
+            // Extensão de sinal só para PC-relativo (deslocamento com sinal). O imediato/direto
+            // de 12 bits do formato 3 é SEM sinal (0..4095): também carrega endereços >= 2048.
+            if (!e && p && (disp & 0x800) != 0) {
                 disp |= 0xFFFFF000;
+            }
+            // Imediato do formato 4 tem 20 bits com sinal (ex.: +LDA #-1)
+            if (e && isImmediatePure && (disp & 0x80000) != 0) {
+                disp |= 0xFFF00000;
             }
             targetAddress = disp;
         }
@@ -293,6 +326,7 @@ public class MaquinaSic implements  Maquina {
         // 7. Resolução de Ponteiro Indireto
         if (n && !i) {
             // REFATORADO: Usa conversão Crua (Unsigned) porque endereços não recebem extensão de sinal
+            checkAddress(targetAddress);
             targetAddress = DataUtils.bytes24ToIntUnsigned(memory, targetAddress * 3);
         }
         
@@ -319,6 +353,7 @@ public class MaquinaSic implements  Maquina {
         if (isImmediate(ins)) {
             operand = targetAddress & 0xFF;
         } else {
+            checkAddress(targetAddress);
             operand = memory[targetAddress * 3 + 2] & 0xFF;
         }
         
@@ -364,6 +399,7 @@ public class MaquinaSic implements  Maquina {
 
     private void stch(byte[] ins) {
         int targetAddress = decodeFlags(ins);
+        checkAddress(targetAddress);
         memory[targetAddress * 3 + 2] = (byte) (registradores[0].getIntVal() & 0xFF);
     }
 
@@ -448,8 +484,8 @@ public class MaquinaSic implements  Maquina {
 
     private void tix(byte[] ins) {
         int operand = getOperandValue(ins);
-        int valorX = registradores[1].getIntVal() + 1;
-        registradores[1].setIntVal(valorX);
+        registradores[1].setIntVal(registradores[1].getIntVal() + 1);
+        int valorX = registradores[1].getIntVal(); // relê: o registrador trunca a 24 bits
 
         if (valorX == operand) {
             setConditionCode(Condicional.Igual);
@@ -516,8 +552,9 @@ public class MaquinaSic implements  Maquina {
 
     private void shiftl(byte[] ins) {
         int n = (ins[1] & 0x0F) + 1; 
-        int val = reg1(ins).getIntVal();
-        reg1(ins).setIntVal((val << n) & 0xFFFFFF); // Shift lógico com máscara de 24 bits
+        int val = reg1(ins).getIntVal() & 0xFFFFFF; // sem os bits de sinal estendidos
+        // Rotação circular em 24 bits (Integer.rotateLeft giraria 32 bits)
+        reg1(ins).setIntVal((val << n) | (val >>> (24 - n)));
     }
 
     private void shiftr(byte[] ins) {
